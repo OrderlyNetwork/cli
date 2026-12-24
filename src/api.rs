@@ -389,10 +389,7 @@ impl OrderlyClient {
 
     pub fn edit_order_spec(order_id: &str, updates: &Value, symbol: &str) -> RequestSpec {
         let mut m = Map::new();
-        m.insert(
-            "order_id".to_string(),
-            js_number(order_id.parse().unwrap_or(0.0)),
-        );
+        m.insert("order_id".to_string(), Value::String(order_id.to_string()));
         m.insert("symbol".to_string(), Value::String(symbol.to_string()));
         if let Value::Object(u) = updates {
             for (k, v) in u {
@@ -519,31 +516,101 @@ impl OrderlyClient {
         &self,
         symbol: &str,
         partial_quantity: Option<f64>,
+        margin_mode: Option<&str>,
     ) -> Result<Value, AppError> {
         // The single-position endpoint defaults to CROSS margin, so use the
         // positions list, which includes both CROSS and ISOLATED rows.
         let positions = self.get_positions(None).await?;
-        let qty = positions
-            .get("data")
-            .and_then(|d| d.get("rows"))
-            .and_then(|r| r.as_array())
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|row| row.get("symbol").and_then(|s| s.as_str()) == Some(symbol))
-            })
-            .and_then(|row| row.get("position_qty"))
+        let (qty, margin_mode) = Self::resolve_close_position(&positions, symbol, margin_mode)?;
+        let body = Self::close_position_body(symbol, qty, partial_quantity, &margin_mode)?;
+        self.place_order(&body).await
+    }
+
+    fn position_qty(row: &Value) -> f64 {
+        row.get("position_qty")
             .and_then(|q| {
                 q.as_f64()
                     .or_else(|| q.as_str().and_then(|s| s.parse().ok()))
             })
-            .unwrap_or(0.0);
-        if qty == 0.0 {
-            return Err(AppError::Msg(format!(
-                "No open position found for {symbol}"
-            )));
+            .unwrap_or(0.0)
+    }
+
+    /// Pick the position bucket to close. With no explicit mode, resolve only
+    /// when a single non-zero bucket exists; otherwise require `--margin-mode`.
+    fn resolve_close_position(
+        positions: &Value,
+        symbol: &str,
+        requested_margin_mode: Option<&str>,
+    ) -> Result<(f64, String), AppError> {
+        let rows = positions
+            .get("data")
+            .and_then(|d| d.get("rows"))
+            .and_then(|r| r.as_array())
+            .map(|rows| rows.as_slice())
+            .unwrap_or(&[]);
+
+        if let Some(requested) = requested_margin_mode.filter(|m| !m.is_empty()) {
+            let requested = requested.to_uppercase();
+            if requested != "CROSS" && requested != "ISOLATED" {
+                return Err(AppError::Msg(
+                    "Invalid margin mode. Use CROSS or ISOLATED.".into(),
+                ));
+            }
+            let qty = rows
+                .iter()
+                .find(|row| {
+                    row.get("symbol").and_then(|s| s.as_str()) == Some(symbol)
+                        && row
+                            .get("margin_mode")
+                            .and_then(|m| m.as_str())
+                            .map(|m| m.eq_ignore_ascii_case(&requested))
+                            .unwrap_or(false)
+                })
+                .map(Self::position_qty)
+                .unwrap_or(0.0);
+            if qty == 0.0 {
+                return Err(AppError::Msg(format!(
+                    "No open position found for {symbol} ({requested})"
+                )));
+            }
+            return Ok((qty, requested));
         }
-        let body = Self::close_position_body(symbol, qty, partial_quantity)?;
-        self.place_order(&body).await
+
+        let mut open: Vec<(f64, String)> = Vec::new();
+        for row in rows {
+            if row.get("symbol").and_then(|s| s.as_str()) != Some(symbol) {
+                continue;
+            }
+            let qty = Self::position_qty(row);
+            if qty == 0.0 {
+                continue;
+            }
+            let mode = row
+                .get("margin_mode")
+                .and_then(|m| m.as_str())
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| {
+                    AppError::Msg(format!(
+                        "Position for {symbol} is missing margin_mode; pass --margin-mode."
+                    ))
+                })?
+                .to_uppercase();
+            open.push((qty, mode));
+        }
+
+        match open.len() {
+            0 => Err(AppError::Msg(format!(
+                "No open position found for {symbol}"
+            ))),
+            1 => Ok(open.remove(0)),
+            _ => {
+                let modes: Vec<String> = open.into_iter().map(|(_, mode)| mode).collect();
+                Err(AppError::Msg(format!(
+                    "Multiple open positions found for {symbol} ({}). Specify --margin-mode CROSS or --margin-mode ISOLATED.",
+                    modes.join(", ")
+                )))
+            }
+        }
     }
 
     /// The reduce-only MARKET order that closes (part of) a position. Kept
@@ -552,12 +619,19 @@ impl OrderlyClient {
         symbol: &str,
         position_qty: f64,
         partial_quantity: Option<f64>,
+        margin_mode: &str,
     ) -> Result<Value, AppError> {
         let qty = position_qty;
         if qty == 0.0 {
             return Err(AppError::Msg(format!(
                 "No open position found for {symbol}"
             )));
+        }
+        let margin_mode = margin_mode.to_uppercase();
+        if margin_mode != "CROSS" && margin_mode != "ISOLATED" {
+            return Err(AppError::Msg(
+                "Invalid margin mode. Use CROSS or ISOLATED.".into(),
+            ));
         }
         let side = if qty > 0.0 { "SELL" } else { "BUY" };
         let abs_qty = qty.abs();
@@ -580,6 +654,7 @@ impl OrderlyClient {
             ("order_type", Value::String("MARKET".to_string())),
             ("side", Value::String(side.to_string())),
             ("order_quantity", Value::String(quantity)),
+            ("margin_mode", Value::String(margin_mode)),
             ("reduce_only", Value::Bool(true)),
         ]))
     }
@@ -810,10 +885,7 @@ impl OrderlyClient {
 
     pub fn edit_algo_order_spec(order_id: &str, updates: &Value, symbol: &str) -> RequestSpec {
         let mut m = Map::new();
-        m.insert(
-            "order_id".to_string(),
-            js_number(order_id.parse().unwrap_or(0.0)),
-        );
+        m.insert("order_id".to_string(), Value::String(order_id.to_string()));
         m.insert("symbol".to_string(), Value::String(symbol.to_string()));
         if let Value::Object(u) = updates {
             for (k, v) in u {
@@ -1082,5 +1154,70 @@ mod tests {
             serde_json::to_string(&v).unwrap(),
             r#"{"symbol":"PERP_ETH_USDC","order_type":"MARKET","side":"BUY","order_quantity":"0.01"}"#
         );
+    }
+
+    #[test]
+    fn close_position_resolves_the_open_margin_bucket() {
+        let positions = serde_json::json!({
+            "data": { "rows": [
+                {"symbol": "PERP_ETH_USDC", "position_qty": 0, "margin_mode": "CROSS"},
+                {"symbol": "PERP_ETH_USDC", "position_qty": 0.01, "margin_mode": "ISOLATED"},
+                {"symbol": "PERP_BTC_USDC", "position_qty": 1, "margin_mode": "CROSS"}
+            ]}
+        });
+        let (qty, mode) =
+            OrderlyClient::resolve_close_position(&positions, "PERP_ETH_USDC", None).unwrap();
+        assert_eq!(qty, 0.01);
+        assert_eq!(mode, "ISOLATED");
+
+        let (qty, mode) =
+            OrderlyClient::resolve_close_position(&positions, "PERP_ETH_USDC", Some("isolated"))
+                .unwrap();
+        assert_eq!(qty, 0.01);
+        assert_eq!(mode, "ISOLATED");
+
+        let err = OrderlyClient::resolve_close_position(&positions, "PERP_ETH_USDC", Some("CROSS"))
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("No open position found for PERP_ETH_USDC (CROSS)"));
+    }
+
+    #[test]
+    fn close_position_requires_mode_when_both_buckets_are_open() {
+        let positions = serde_json::json!({
+            "data": { "rows": [
+                {"symbol": "PERP_ETH_USDC", "position_qty": 0.02, "margin_mode": "CROSS"},
+                {"symbol": "PERP_ETH_USDC", "position_qty": 0.01, "margin_mode": "ISOLATED"}
+            ]}
+        });
+        let err =
+            OrderlyClient::resolve_close_position(&positions, "PERP_ETH_USDC", None).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("Multiple open positions"));
+        assert!(message.contains("--margin-mode"));
+    }
+
+    #[test]
+    fn close_position_body_includes_margin_mode() {
+        let body =
+            OrderlyClient::close_position_body("PERP_ETH_USDC", 0.01, None, "isolated").unwrap();
+        assert_eq!(body["side"], "SELL");
+        assert_eq!(body["order_quantity"], "0.01");
+        assert_eq!(body["margin_mode"], "ISOLATED");
+        assert_eq!(body["reduce_only"], true);
+    }
+
+    #[test]
+    fn edit_specs_preserve_large_order_ids_as_strings() {
+        let updates = obj(vec![("order_price", Value::Number(1001.into()))]);
+        let spec = OrderlyClient::edit_order_spec("9007199254740993", &updates, "PERP_ETH_USDC");
+        let body = spec.body.unwrap();
+        assert_eq!(body["order_id"], "9007199254740993");
+
+        let algo_spec =
+            OrderlyClient::edit_algo_order_spec("1234567890123456789", &updates, "PERP_ETH_USDC");
+        let algo_body = algo_spec.body.unwrap();
+        assert_eq!(algo_body["order_id"], "1234567890123456789");
     }
 }

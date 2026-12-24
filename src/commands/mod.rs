@@ -520,6 +520,7 @@ pub async fn dispatch(cli: crate::cli::Cli) -> Result<(), AppError> {
                 args.acct.account.as_deref(),
                 ctx,
                 args.quantity,
+                args.margin_mode.as_deref(),
                 args.dry_run,
             )
             .await

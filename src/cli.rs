@@ -439,6 +439,10 @@ pub struct PositionsCloseArgs {
     #[arg(long, value_name = "n")]
     pub quantity: Option<f64>,
 
+    /// Margin mode: CROSS or ISOLATED (required when both are open)
+    #[arg(long = "margin-mode", value_name = "mode")]
+    pub margin_mode: Option<String>,
+
     /// Print the request payload without signing or sending it
     #[arg(long)]
     pub dry_run: bool,
@@ -1017,7 +1021,7 @@ pub struct WithdrawArgs {
     #[arg(long, value_name = "amount")]
     pub amount: Option<String>,
 
-    /// Amount is in smallest units (default: false, use human-readable like 10.5)
+    /// Amount is a positive whole number in smallest units (default: false, use human-readable like 10.5)
     #[arg(long)]
     pub raw: bool,
 

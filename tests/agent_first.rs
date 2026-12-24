@@ -117,6 +117,101 @@ fn algo_order_place_dry_run_prints_the_request() {
 }
 
 #[test]
+fn positions_close_dry_run_supports_explicit_margin_mode() {
+    let out = run(&[
+        "positions-close",
+        "PERP_ETH_USDC",
+        "--margin-mode",
+        "isolated",
+        "--dry-run",
+        "--account",
+        NO_SUCH_ACCOUNT,
+        "--network",
+        "testnet",
+    ]);
+    assert!(
+        out.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let v: Value = serde_json::from_slice(&out.stdout).expect("dry-run must print JSON");
+    assert_eq!(v["dryRun"], true);
+    assert_eq!(v["body"]["margin_mode"], "ISOLATED");
+    assert_eq!(v["body"]["reduce_only"], true);
+}
+
+#[test]
+fn positions_close_rejects_invalid_margin_mode() {
+    let out = run(&[
+        "positions-close",
+        "PERP_ETH_USDC",
+        "--margin-mode",
+        "BAD",
+        "--dry-run",
+        "--account",
+        NO_SUCH_ACCOUNT,
+        "--network",
+        "testnet",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Invalid margin mode"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn order_edit_dry_run_preserves_large_order_id() {
+    let out = run(&[
+        "order-edit",
+        "9007199254740993",
+        "--price",
+        "1001",
+        "--dry-run",
+        "--account",
+        NO_SUCH_ACCOUNT,
+        "--network",
+        "testnet",
+    ]);
+    assert!(
+        out.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let v: Value = serde_json::from_slice(&out.stdout).expect("dry-run must print JSON");
+    assert_eq!(v["body"]["order_id"], "9007199254740993");
+}
+
+#[test]
+fn withdraw_raw_dry_run_rejects_non_positive_or_fractional_amounts() {
+    for amount in ["0", "1.5"] {
+        let out = run(&[
+            "withdraw",
+            "USDC",
+            "421614",
+            "--amount",
+            amount,
+            "--raw",
+            "--dry-run",
+            "--account",
+            NO_SUCH_ACCOUNT,
+            "--network",
+            "testnet",
+        ]);
+        assert_eq!(out.status.code(), Some(2), "amount {amount} should fail");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("Raw amount must be a positive whole number"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
 fn unknown_command_exits_2() {
     let out = run(&["definitely-not-a-command"]);
     assert_eq!(out.status.code(), Some(2));

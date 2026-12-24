@@ -121,6 +121,42 @@ pub async fn deposit_info(token: &str, chain_id: i64, ctx: Ctx) -> Result<(), Ap
     Ok(())
 }
 
+fn normalize_positive_raw_amount(amount: &str) -> Option<String> {
+    if amount.is_empty() || !amount.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = amount.trim_start_matches('0');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn integer_string_le(left: &str, right: &str) -> bool {
+    let left = left.trim_start_matches('0');
+    let right = right.trim_start_matches('0');
+    if left.len() != right.len() {
+        left.len() < right.len()
+    } else {
+        left <= right
+    }
+}
+
+fn fee_in_raw_units(fee: f64, decimals: u32) -> Option<String> {
+    let fee_str = crate::output::js_f64_to_string(fee);
+    evm::parse_units(&fee_str, decimals).ok()
+}
+
+fn invalid_raw_amount(amount: &str) -> AppError {
+    super::fail_hints(
+        format!("Invalid amount: {amount}"),
+        vec![
+            "Raw amount must be a positive whole number in the token's smallest units.".to_string(),
+        ],
+    )
+}
+
 async fn resolve_raw_amount(
     client: &crate::api::OrderlyClient,
     token: &str,
@@ -199,17 +235,18 @@ pub async fn withdraw(
     dry_run: bool,
 ) -> Result<(), AppError> {
     if dry_run {
-        let amount_num = super::js_number(amount);
-        if amount.is_empty() || amount_num.is_nan() || (!raw_amount && amount_num <= 0.0) {
-            let hint = if raw_amount {
-                "Amount must be a valid positive number."
-            } else {
-                "Amount must be a valid positive number (e.g., 10.5)"
-            };
-            return Err(super::fail_hints(
-                format!("Invalid amount: {amount}"),
-                vec![hint.to_string()],
-            ));
+        if raw_amount {
+            if normalize_positive_raw_amount(amount).is_none() {
+                return Err(invalid_raw_amount(amount));
+            }
+        } else {
+            let amount_num = super::js_number(amount);
+            if amount.is_empty() || !amount_num.is_finite() || amount_num <= 0.0 {
+                return Err(super::fail_hints(
+                    format!("Invalid amount: {amount}"),
+                    vec!["Amount must be a valid positive number (e.g., 10.5)".to_string()],
+                ));
+            }
         }
 
         let mut body_pairs = vec![
@@ -256,17 +293,11 @@ pub async fn withdraw(
         )));
     }
 
-    let amount_num = super::js_number(amount);
     let raw_amount_value = if raw_amount {
-        if amount.is_empty() || amount_num.is_nan() {
-            return Err(super::fail_hints(
-                format!("Invalid amount: {amount}"),
-                vec!["Amount must be a valid positive number.".to_string()],
-            ));
-        }
-        amount.to_string()
+        normalize_positive_raw_amount(amount).ok_or_else(|| invalid_raw_amount(amount))?
     } else {
-        if amount.is_empty() || amount_num.is_nan() || amount_num <= 0.0 {
+        let amount_num = super::js_number(amount);
+        if amount.is_empty() || !amount_num.is_finite() || amount_num <= 0.0 {
             return Err(super::fail_hints(
                 format!("Invalid amount: {amount}"),
                 vec!["Amount must be a valid positive number (e.g., 10.5)".to_string()],
@@ -279,18 +310,25 @@ pub async fn withdraw(
         contracts::get_withdrawal_fee(token, chain_id, ctx.network).await?
     {
         let fee = if allow_cross_chain { cross_fee } else { fee };
-        if fee > 0.0 && amount_num <= fee {
-            return Err(super::fail_hints(
-                format!(
-                    "Withdrawal amount ({amount} {}) must be greater than the withdrawal fee ({fee} {}).",
-                    token.to_uppercase(),
-                    token.to_uppercase()
-                ),
-                vec![format!(
-                    "Minimum withdrawal: slightly above {fee} {} (amount must exceed the fee).",
-                    token.to_uppercase()
-                )],
-            ));
+        if fee > 0.0 {
+            let decimals = contracts::get_token_decimals(token, chain_id, ctx.network)
+                .await?
+                .ok_or_else(|| super::fail(format!("Token {} not found", token.to_uppercase())))?;
+            let fee_raw = fee_in_raw_units(fee, decimals.max(0) as u32)
+                .ok_or_else(|| super::fail(format!("Invalid withdrawal fee for {token}")))?;
+            if integer_string_le(&raw_amount_value, &fee_raw) {
+                return Err(super::fail_hints(
+                    format!(
+                        "Withdrawal amount ({amount} {}) must be greater than the withdrawal fee ({fee} {}).",
+                        token.to_uppercase(),
+                        token.to_uppercase()
+                    ),
+                    vec![format!(
+                        "Minimum withdrawal: slightly above {fee} {} (amount must exceed the fee).",
+                        token.to_uppercase()
+                    )],
+                ));
+            }
         }
     }
 
@@ -520,5 +558,29 @@ mod tests {
         let mut message = json!({"brokerId": "demo", "chainId": 421614});
         allow_cross_chain_message(&mut message, false);
         assert!(message.get("allowCrossChainWithdraw").is_none());
+    }
+
+    #[test]
+    fn raw_amount_must_be_a_positive_whole_number() {
+        assert_eq!(
+            normalize_positive_raw_amount("001000000"),
+            Some("1000000".to_string())
+        );
+        assert_eq!(normalize_positive_raw_amount("0"), None);
+        assert_eq!(normalize_positive_raw_amount("000"), None);
+        assert_eq!(normalize_positive_raw_amount("-5"), None);
+        assert_eq!(normalize_positive_raw_amount("1.5"), None);
+        assert_eq!(normalize_positive_raw_amount("1e6"), None);
+        assert_eq!(normalize_positive_raw_amount(""), None);
+    }
+
+    #[test]
+    fn raw_amount_fee_comparison_uses_base_units() {
+        let fee = fee_in_raw_units(1.0, 6).unwrap();
+        assert_eq!(fee, "1000000");
+        assert!(integer_string_le("500000", &fee));
+        assert!(integer_string_le("1000000", &fee));
+        assert!(!integer_string_le("1000001", &fee));
+        assert!(!integer_string_le("999999999999999999999", &fee));
     }
 }

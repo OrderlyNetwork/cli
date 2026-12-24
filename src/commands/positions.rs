@@ -21,12 +21,18 @@ pub async fn close_position(
     account: Option<&str>,
     ctx: Ctx,
     quantity: Option<f64>,
+    margin_mode: Option<&str>,
     dry_run: bool,
 ) -> Result<(), AppError> {
     let symbol = symbol.to_uppercase();
+    let margin_mode = normalize_margin_mode(margin_mode)?;
     if dry_run {
         let quantity_value = match quantity {
             Some(q) => serde_json::Value::String(crate::output::js_f64_to_string(q)),
+            None => serde_json::Value::Null,
+        };
+        let margin_mode_value = match margin_mode.as_deref() {
+            Some(mode) => serde_json::Value::String(mode.to_string()),
             None => serde_json::Value::Null,
         };
         let body = crate::api::obj(vec![
@@ -37,14 +43,15 @@ pub async fn close_position(
             ),
             ("side", serde_json::Value::Null),
             ("order_quantity", quantity_value),
+            ("margin_mode", margin_mode_value),
             ("reduce_only", serde_json::Value::Bool(true)),
         ]);
         return super::dry_run::emit(
             &crate::api::OrderlyClient::place_order_spec(&body),
             Some(
-                "side (BUY for a short, SELL for a long) and the default quantity come from the live position. MARKET is not supported for Orderly Predict; use predict-close for Predict positions.",
+                "side (BUY for a short, SELL for a long), margin_mode, and the default quantity come from the live position. If both CROSS and ISOLATED positions are open, pass --margin-mode. MARKET is not supported for Orderly Predict; use predict-close for Predict positions.",
             ),
-            &["GET /v1/position/{symbol} (authenticated)"],
+            &["GET /v1/positions (authenticated)"],
         );
     }
 
@@ -59,9 +66,22 @@ pub async fn close_position(
             ));
         }
     }
-    let result = client.close_position(&symbol, quantity).await?;
+    let result = client
+        .close_position(&symbol, quantity, margin_mode.as_deref())
+        .await?;
     output(&result, ctx.format);
     Ok(())
+}
+
+fn normalize_margin_mode(margin_mode: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(mode) = margin_mode.filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    let upper = mode.to_uppercase();
+    if upper != "CROSS" && upper != "ISOLATED" {
+        return Err(super::fail("Invalid margin mode. Use CROSS or ISOLATED."));
+    }
+    Ok(Some(upper))
 }
 
 #[allow(clippy::too_many_arguments)]

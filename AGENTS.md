@@ -87,6 +87,12 @@ and aborts if `npm whoami` fails: `NODE_AUTH_TOKEN` on its own is ignored
 outside `actions/setup-node`, which is how an unauthenticated publish can look
 successful while doing nothing. See `INSTALL.md`.
 
+The shared npm-release template invokes the repo's `npm-release` script
+(`scripts/npm-release.mjs`). It authenticates the self-hosted GitLab `origin`
+before running `@orderly.network/npm-release`, then explicitly pushes the
+release commit and tag; without this wrapper the helper does not rewrite
+self-hosted remotes and can publish while silently failing to push.
+
 ## Troubleshooting
 
 - **Linux keychain**: requires a running Secret Service (gnome-keyring / KWallet)

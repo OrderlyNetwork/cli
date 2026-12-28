@@ -58,6 +58,26 @@ fn number_value(value: f64) -> Value {
     }
 }
 
+pub(crate) fn resolve_verified_symbol(
+    supplied: Option<&str>,
+    live_symbol: Option<&str>,
+    order_kind: &str,
+    order_id: &str,
+) -> Result<Option<String>, AppError> {
+    let supplied = supplied.filter(|s| !s.is_empty());
+    let live_symbol = live_symbol.filter(|s| !s.is_empty());
+    if let (Some(supplied), Some(live_symbol)) = (supplied, live_symbol) {
+        if !supplied.eq_ignore_ascii_case(live_symbol) {
+            return Err(super::fail(format!(
+                "Symbol mismatch: --symbol {supplied} does not match {order_kind} {order_id} symbol {live_symbol}."
+            )));
+        }
+    }
+    Ok(live_symbol
+        .map(String::from)
+        .or_else(|| supplied.map(String::from)))
+}
+
 fn build_edit_order_body(data: &Value, price: Option<&str>, quantity: Option<&str>) -> Value {
     let order_type = data.get("type").cloned().unwrap_or(Value::Null);
     let order_side = data.get("side").cloned().unwrap_or(Value::Null);
@@ -230,19 +250,18 @@ pub async fn cancel(
 
     let (_, _, client) = create_authenticated_client(account, ctx.network).await?;
 
-    let mut order_symbol = symbol.filter(|s| !s.is_empty()).map(String::from);
-    if order_symbol.is_none() {
-        let order_res = client.get_order(order_id).await?;
-        let success = order_res.get("success").and_then(|s| s.as_bool()) == Some(true);
-        let data = order_res.get("data").filter(|d| !d.is_null()).cloned();
-        let Some(data) = data.filter(|_| success) else {
-            return Err(super::fail(format!("Order {order_id} not found.")));
-        };
-        order_symbol = data
-            .get("symbol")
-            .and_then(|s| s.as_str())
-            .map(String::from);
-    }
+    let order_res = client.get_order(order_id).await?;
+    let success = order_res.get("success").and_then(|s| s.as_bool()) == Some(true);
+    let data = order_res.get("data").filter(|d| !d.is_null()).cloned();
+    let Some(data) = data.filter(|_| success) else {
+        return Err(super::fail(format!("Order {order_id} not found.")));
+    };
+    let order_symbol = resolve_verified_symbol(
+        symbol,
+        data.get("symbol").and_then(|s| s.as_str()),
+        "order",
+        order_id,
+    )?;
 
     let result = client
         .cancel_order(order_id, order_symbol.as_deref())
@@ -319,14 +338,12 @@ pub async fn edit(
         return Err(super::fail(format!("Order {order_id} not found.")));
     };
 
-    let order_symbol = symbol
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            data.get("symbol")
-                .and_then(|s| s.as_str())
-                .map(String::from)
-        });
+    let order_symbol = resolve_verified_symbol(
+        symbol,
+        data.get("symbol").and_then(|s| s.as_str()),
+        "order",
+        order_id,
+    )?;
 
     let body = build_edit_order_body(&data, price, quantity);
     let result = client
@@ -737,5 +754,49 @@ mod tests {
         let body = build_edit_order_body(&live, Some("3100"), None);
         assert_eq!(body["reduce_only"], false);
         assert!(body.get("margin_mode").is_none());
+    }
+
+    #[test]
+    fn supplied_symbol_must_match_live_order_symbol() {
+        let err =
+            resolve_verified_symbol(Some("PERP_BTC_USDC"), Some("PERP_ETH_USDC"), "order", "123")
+                .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("Symbol mismatch"), "message: {message}");
+        assert!(message.contains("PERP_BTC_USDC"), "message: {message}");
+        assert!(message.contains("PERP_ETH_USDC"), "message: {message}");
+        assert!(message.contains("order 123"), "message: {message}");
+    }
+
+    #[test]
+    fn supplied_symbol_match_is_case_insensitive_and_canonicalized() {
+        let resolved = resolve_verified_symbol(
+            Some("perp_eth_usdc"),
+            Some("PERP_ETH_USDC"),
+            "algo order",
+            "456",
+        )
+        .unwrap();
+        assert_eq!(resolved.as_deref(), Some("PERP_ETH_USDC"));
+    }
+
+    #[test]
+    fn omitted_symbol_resolves_from_live_order_and_missing_live_falls_back() {
+        assert_eq!(
+            resolve_verified_symbol(None, Some("PERP_ETH_USDC"), "order", "1")
+                .unwrap()
+                .as_deref(),
+            Some("PERP_ETH_USDC")
+        );
+        assert_eq!(
+            resolve_verified_symbol(Some("PERP_ETH_USDC"), None, "order", "1")
+                .unwrap()
+                .as_deref(),
+            Some("PERP_ETH_USDC")
+        );
+        assert_eq!(
+            resolve_verified_symbol(None, None, "order", "1").unwrap(),
+            None
+        );
     }
 }

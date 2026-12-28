@@ -730,19 +730,18 @@ pub async fn cancel_algo_order(
 
     let (_, _, client) = create_authenticated_client(account, ctx.network).await?;
 
-    let mut order_symbol = symbol.filter(|s| !s.is_empty()).map(String::from);
-    if order_symbol.is_none() {
-        let order_res = client.find_algo_order_by_id(order_id).await?;
-        let success = order_res.get("success").and_then(|s| s.as_bool()) == Some(true);
-        let data = order_res.get("data").filter(|d| !d.is_null()).cloned();
-        let Some(data) = data.filter(|_| success) else {
-            return Err(super::fail(format!("Algo order {order_id} not found.")));
-        };
-        order_symbol = data
-            .get("symbol")
-            .and_then(|s| s.as_str())
-            .map(String::from);
-    }
+    let order_res = client.find_algo_order_by_id(order_id).await?;
+    let success = order_res.get("success").and_then(|s| s.as_bool()) == Some(true);
+    let data = order_res.get("data").filter(|d| !d.is_null()).cloned();
+    let Some(data) = data.filter(|_| success) else {
+        return Err(super::fail(format!("Algo order {order_id} not found.")));
+    };
+    let order_symbol = crate::commands::order::resolve_verified_symbol(
+        symbol,
+        data.get("symbol").and_then(|s| s.as_str()),
+        "algo order",
+        order_id,
+    )?;
 
     match client
         .cancel_algo_order(order_id, order_symbol.as_deref().unwrap_or(""))
@@ -825,15 +824,12 @@ pub async fn edit_algo_order(
         return Err(super::fail(format!("Algo order {order_id} not found.")));
     };
 
-    let order_symbol = symbol
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            data.get("symbol")
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        });
+    let order_symbol = crate::commands::order::resolve_verified_symbol(
+        symbol,
+        data.get("symbol").and_then(|s| s.as_str()),
+        "algo order",
+        order_id,
+    )?;
 
     check_edit_trigger_prices(
         &client,

@@ -58,6 +58,69 @@ fn number_value(value: f64) -> Value {
     }
 }
 
+fn build_edit_order_body(data: &Value, price: Option<&str>, quantity: Option<&str>) -> Value {
+    let order_type = data.get("type").cloned().unwrap_or(Value::Null);
+    let order_side = data.get("side").cloned().unwrap_or(Value::Null);
+    let existing_price = data.get("price").filter(|p| !p.is_null()).map(js_string_of);
+    let existing_quantity = data
+        .get("quantity")
+        .filter(|q| !q.is_null())
+        .map(js_string_of);
+    let existing_visible_qty = data
+        .get("visible_quantity")
+        .filter(|v| !v.is_null())
+        .and_then(|v| v.as_f64());
+    let existing_client_order_id = data
+        .get("client_order_id")
+        .filter(|v| !v.is_null())
+        .map(js_string_of);
+    let existing_reduce_only = data.get("reduce_only").and_then(|v| v.as_bool());
+    let existing_margin_mode = data
+        .get("margin_mode")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+        .map(String::from);
+
+    let order_price = match price {
+        Some(p) => number_value(super::js_number(p)),
+        None => number_value(
+            existing_price
+                .as_deref()
+                .map(super::js_number)
+                .unwrap_or(f64::NAN),
+        ),
+    };
+    let order_quantity = match quantity {
+        Some(q) => number_value(super::js_number(q)),
+        None => number_value(
+            existing_quantity
+                .as_deref()
+                .map(super::js_number)
+                .unwrap_or(f64::NAN),
+        ),
+    };
+
+    let mut pairs: Vec<(&str, Value)> = vec![
+        ("order_type", order_type),
+        ("side", order_side),
+        ("order_price", order_price),
+        ("order_quantity", order_quantity),
+    ];
+    if let Some(v) = existing_visible_qty {
+        pairs.push(("visible_quantity", number_value(v)));
+    }
+    if let Some(id) = existing_client_order_id {
+        pairs.push(("client_order_id", Value::String(id)));
+    }
+    if let Some(value) = existing_reduce_only {
+        pairs.push(("reduce_only", Value::Bool(value)));
+    }
+    if let Some(mode) = existing_margin_mode {
+        pairs.push(("margin_mode", Value::String(mode)));
+    }
+    obj(pairs)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn place(
     symbol: &str,
@@ -241,7 +304,7 @@ pub async fn edit(
         return super::dry_run::emit(
             &spec,
             Some(
-                "order_type, side, visible_quantity and client_order_id are copied from the live order; an omitted --symbol is resolved from it too.",
+                "order_type, side, visible_quantity, client_order_id, reduce_only and margin_mode are copied from the live order; an omitted --symbol is resolved from it too.",
             ),
             &["GET /v1/order/{order_id} (authenticated)"],
         );
@@ -265,56 +328,9 @@ pub async fn edit(
                 .map(String::from)
         });
 
-    let order_type = data.get("type").cloned().unwrap_or(Value::Null);
-    let order_side = data.get("side").cloned().unwrap_or(Value::Null);
-    let existing_price = data.get("price").filter(|p| !p.is_null()).map(js_string_of);
-    let existing_quantity = data
-        .get("quantity")
-        .filter(|q| !q.is_null())
-        .map(js_string_of);
-    let existing_visible_qty = data
-        .get("visible_quantity")
-        .filter(|v| !v.is_null())
-        .and_then(|v| v.as_f64());
-    let existing_client_order_id = data
-        .get("client_order_id")
-        .filter(|v| !v.is_null())
-        .map(js_string_of);
-
-    let order_price = match price {
-        Some(p) => number_value(super::js_number(p)),
-        None => number_value(
-            existing_price
-                .as_deref()
-                .map(super::js_number)
-                .unwrap_or(f64::NAN),
-        ),
-    };
-    let order_quantity = match quantity {
-        Some(q) => number_value(super::js_number(q)),
-        None => number_value(
-            existing_quantity
-                .as_deref()
-                .map(super::js_number)
-                .unwrap_or(f64::NAN),
-        ),
-    };
-
-    let mut pairs: Vec<(&str, Value)> = vec![
-        ("order_type", order_type),
-        ("side", order_side),
-        ("order_price", order_price),
-        ("order_quantity", order_quantity),
-    ];
-    if let Some(v) = existing_visible_qty {
-        pairs.push(("visible_quantity", number_value(v)));
-    }
-    if let Some(id) = existing_client_order_id {
-        pairs.push(("client_order_id", Value::String(id)));
-    }
-
+    let body = build_edit_order_body(&data, price, quantity);
     let result = client
-        .edit_order(order_id, &obj(pairs), order_symbol.as_deref().unwrap_or(""))
+        .edit_order(order_id, &body, order_symbol.as_deref().unwrap_or(""))
         .await?;
     output(&result, ctx.format);
     Ok(())
@@ -676,5 +692,50 @@ mod tests {
             assert!(message.contains("reduce_only"), "message: {message}");
             assert!(message.contains("boolean"), "message: {message}");
         }
+    }
+
+    #[test]
+    fn order_edit_body_preserves_safety_fields() {
+        let live = json!({
+            "symbol": "PERP_ETH_USDC",
+            "type": "LIMIT",
+            "side": "SELL",
+            "price": "3000",
+            "quantity": "0.02",
+            "visible_quantity": 0.01,
+            "client_order_id": "cid-1",
+            "reduce_only": true,
+            "margin_mode": "ISOLATED"
+        });
+        let body = build_edit_order_body(&live, Some("3100"), Some("0.03"));
+        assert_eq!(body["order_type"], "LIMIT");
+        assert_eq!(body["side"], "SELL");
+        assert_eq!(body["order_price"], 3100.0);
+        assert_eq!(body["order_quantity"], 0.03);
+        assert_eq!(body["visible_quantity"], 0.01);
+        assert_eq!(body["client_order_id"], "cid-1");
+        assert_eq!(body["reduce_only"], true);
+        assert_eq!(body["margin_mode"], "ISOLATED");
+
+        let updates = build_edit_order_body(&live, None, None);
+        let spec = crate::api::OrderlyClient::edit_order_spec("123", &updates, "PERP_ETH_USDC");
+        let request = spec.body.unwrap();
+        assert_eq!(request["reduce_only"], true);
+        assert_eq!(request["margin_mode"], "ISOLATED");
+    }
+
+    #[test]
+    fn order_edit_body_preserves_false_reduce_only_and_omits_absent_fields() {
+        let live = json!({
+            "symbol": "PERP_ETH_USDC",
+            "type": "LIMIT",
+            "side": "BUY",
+            "price": "3000",
+            "quantity": "0.02",
+            "reduce_only": false
+        });
+        let body = build_edit_order_body(&live, Some("3100"), None);
+        assert_eq!(body["reduce_only"], false);
+        assert!(body.get("margin_mode").is_none());
     }
 }

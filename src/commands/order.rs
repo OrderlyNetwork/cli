@@ -431,6 +431,13 @@ fn normalize_batch_order(order: &Value, index: usize) -> Result<Value, AppError>
     }
 
     let raw_client_id = nullish(order, &["client_order_id", "clientOrderId"]);
+    let raw_reduce_only = nullish(order, &["reduce_only", "reduceOnly"]);
+    let reduce_only = match raw_reduce_only {
+        Some(value) => Some(value.as_bool().ok_or_else(|| {
+            super::fail(format!("Order {idx}: \"reduce_only\" must be a boolean."))
+        })?),
+        None => None,
+    };
 
     let symbol_normalized = normalize_symbol(symbol).map_err(AppError::from)?;
     let mut pairs: Vec<(&str, Value)> = vec![
@@ -444,6 +451,9 @@ fn normalize_batch_order(order: &Value, index: usize) -> Result<Value, AppError>
     }
     if let Some(id) = raw_client_id {
         pairs.push(("client_order_id", Value::String(js_string_of(id))));
+    }
+    if reduce_only == Some(true) {
+        pairs.push(("reduce_only", Value::Bool(true)));
     }
     Ok(obj(pairs))
 }
@@ -600,4 +610,71 @@ pub async fn order_trades(order_id: &str, account: Option<&str>, ctx: Ctx) -> Re
     let result = client.get_order_trades(order_id).await?;
     output(&result, ctx.format);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn batch_order_preserves_reduce_only() {
+        let order = json!({
+            "symbol": "PERP_ETH_USDC",
+            "type": "LIMIT",
+            "side": "SELL",
+            "quantity": "0.01",
+            "price": "3000",
+            "reduce_only": true
+        });
+        let normalized = normalize_batch_order(&order, 0).unwrap();
+        assert_eq!(normalized["reduce_only"], true);
+
+        let camel = json!({
+            "symbol": "PERP_ETH_USDC",
+            "type": "MARKET",
+            "side": "SELL",
+            "quantity": "0.01",
+            "reduceOnly": true
+        });
+        assert_eq!(
+            normalize_batch_order(&camel, 1).unwrap()["reduce_only"],
+            true
+        );
+
+        let body = crate::api::OrderlyClient::place_batch_order_spec(&[normalized])
+            .body
+            .unwrap();
+        assert_eq!(body["orders"][0]["reduce_only"], true);
+    }
+
+    #[test]
+    fn batch_order_omits_false_reduce_only() {
+        let order = json!({
+            "symbol": "PERP_ETH_USDC",
+            "type": "MARKET",
+            "side": "SELL",
+            "quantity": "0.01",
+            "reduce_only": false
+        });
+        let normalized = normalize_batch_order(&order, 0).unwrap();
+        assert!(normalized.get("reduce_only").is_none());
+    }
+
+    #[test]
+    fn batch_order_rejects_non_boolean_reduce_only() {
+        for value in [json!("true"), json!(1), json!([])] {
+            let order = json!({
+                "symbol": "PERP_ETH_USDC",
+                "type": "MARKET",
+                "side": "SELL",
+                "quantity": "0.01",
+                "reduce_only": value
+            });
+            let err = normalize_batch_order(&order, 0).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("reduce_only"), "message: {message}");
+            assert!(message.contains("boolean"), "message: {message}");
+        }
+    }
 }

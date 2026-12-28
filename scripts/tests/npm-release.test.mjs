@@ -27,6 +27,7 @@ ${body}
   wrapper('git', `
 if (process.env.FAIL_PUSH === '1' && args[0] === 'push') process.exit(7);
 if (args[0] === 'rev-parse') process.stdout.write('main\\n');
+if (args[0] === 'remote' && args[1] === 'get-url') process.stdout.write(process.env.EXISTING_ORIGIN || '');
 `);
   wrapper('npx', '');
   return { bin: dir, log };
@@ -55,11 +56,37 @@ function runRelease(env, failPush = false) {
   return { result, calls };
 }
 
-test('npm-release authenticates self-hosted GitLab, runs the release helper, then pushes', () => {
-  const { result, calls } = runRelease({});
-  assert.equal(result.status, 0);
+test('npm-release preserves the runner clone origin instead of CI_SERVER_URL', () => {
+  const { result, calls } = runRelease({
+    EXISTING_ORIGIN:
+      'https://gitlab-ci-token:job-secret@runner-clone-host.example/group/repo.git\n',
+    CI_SERVER_URL: 'https://unreachable.example.test/',
+  });
+  assert.equal(result.status, 0, result.stderr);
   const auth = Buffer.from('oauth2:secret').toString('base64');
   assert.deepEqual(calls, [
+    ['git', 'remote', 'get-url', 'origin'],
+    ['git', 'remote', 'set-url', 'origin', 'https://runner-clone-host.example/group/repo.git'],
+    [
+      'git',
+      'config',
+      '--local',
+      'http.https://runner-clone-host.example/.extraHeader',
+      `Authorization: Basic ${auth}`,
+    ],
+    ['npx', '--yes', '@orderly.network/npm-release'],
+    ['git', 'push', '--follow-tags', 'origin', 'HEAD:refs/heads/main'],
+  ]);
+});
+
+test('npm-release falls back to CI_SERVER_URL when the existing origin is not HTTP', () => {
+  const { result, calls } = runRelease({
+    EXISTING_ORIGIN: 'git@runner-clone-host.example:group/repo.git\n',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const auth = Buffer.from('oauth2:secret').toString('base64');
+  assert.deepEqual(calls, [
+    ['git', 'remote', 'get-url', 'origin'],
     ['git', 'remote', 'set-url', 'origin', 'https://gitlab.example.test/group/repo.git'],
     ['git', 'config', '--local', 'http.https://gitlab.example.test/.extraHeader', `Authorization: Basic ${auth}`],
     ['npx', '--yes', '@orderly.network/npm-release'],

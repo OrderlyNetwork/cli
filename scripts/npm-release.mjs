@@ -25,6 +25,26 @@ function requireEnv(name) {
   return value;
 }
 
+function cleanHttpRemote(value) {
+  if (!value) return null;
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+    url.username = '';
+    url.password = '';
+    url.search = '';
+    url.hash = '';
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+const existingOrigin = run('git', ['remote', 'get-url', 'origin'], {
+  capture: true,
+});
+const runnerRemote =
+  existingOrigin.status === 0 ? cleanHttpRemote(existingOrigin.stdout) : null;
 const server = (
   process.env.CI_SERVER_URL || `https://${requireEnv('CI_SERVER_HOST')}`
 ).replace(/\/+$/, '');
@@ -34,12 +54,17 @@ const branch =
   process.env.CI_COMMIT_BRANCH ||
   run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { capture: true }).stdout.trim();
 
-run('git', ['remote', 'set-url', 'origin', `${server}/${projectPath}.git`]);
+// Keep the host the runner actually cloned from: in Docker runners that can be
+// an internal clone_url, while CI_SERVER_URL is an external name the job
+// container may not resolve.
+const remoteUrl = runnerRemote ?? `${server}/${projectPath}.git`;
+const remoteBase = new URL(remoteUrl).origin;
+run('git', ['remote', 'set-url', 'origin', remoteUrl]);
 const auth = Buffer.from(`oauth2:${token}`).toString('base64');
 run('git', [
   'config',
   '--local',
-  `http.${server}/.extraHeader`,
+  `http.${remoteBase}/.extraHeader`,
   `Authorization: Basic ${auth}`,
 ]);
 
